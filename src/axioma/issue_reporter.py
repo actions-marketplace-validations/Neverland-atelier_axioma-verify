@@ -6,7 +6,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from typing import Set
+from typing import Any, Dict, List, Set, Tuple
 
 
 class DeadBranchEliminator(ast.NodeTransformer):
@@ -18,10 +18,83 @@ class DeadBranchEliminator(ast.NodeTransformer):
     def visit_If(self, node: ast.If):
         self.generic_visit(node)
         if node.lineno in self.dead_lines:
-            # If an else branch exists, promote it; otherwise prune the dead If node entirely
             return node.orelse if node.orelse else None
         return node
 
+
+def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
+    res = subprocess.run(
+        [sys.executable, "-m", "axioma.cli", file_path, "--json"],
+        env={**os.environ, "PYTHONPATH": "src"},
+        capture_output=True,
+        text=True,
+    )
+    if not res.stdout.strip():
+        return {"status": "ERROR", "proven_vulnerabilities": [], "stderr": res.stderr}
+    return json.loads(res.stdout)
+
+
+def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
+    dead_lines: Set[int] = set()
+    by_line: Dict[int, List[str]] = {}
+
+    for b in vulns:
+        b_type = b.get("bug_type", "")
+        if "UnsupportedConstruct" in b_type:
+            continue
+        if "UnreachableBranch" in b_type:
+            dead_lines.add(b["line_number"])
+        elif b.get("suggested_fix"):
+            fix = b["suggested_fix"]
+            existing = by_line.setdefault(b["line_number"], [])
+            if fix not in existing:
+                existing.append(fix)
+
+    lines = code.splitlines()
+    for ln in sorted(by_line.keys(), reverse=True):
+        if 1 <= ln <= len(lines):
+            indent = len(lines[ln - 1]) - len(lines[ln - 1].lstrip())
+            pad = " " * indent
+            guard_block = textwrap.indent("\n".join(by_line[ln]), pad)
+            lines.insert(ln - 1, guard_block)
+    patched_code = "\n".join(lines)
+
+    if dead_lines:
+        patched_tree = ast.parse(patched_code)
+        pruned_tree = DeadBranchEliminator(dead_lines).visit(patched_tree)
+        ast.fix_missing_locations(pruned_tree)
+        patched_code = ast.unparse(pruned_tree)
+
+    return patched_code
+
+
+def _run_closed_loop_cegis(
+    initial_code: str, initial_vulns: List[Dict[str, Any]], max_iters: int = 3
+) -> Tuple[str, bool, int]:
+    current_code = initial_code
+    current_vulns = initial_vulns
+
+    for iteration in range(1, max_iters + 1):
+        actionable = [
+            v for v in current_vulns if "UnsupportedConstruct" not in v.get("bug_type", "")
+        ]
+        if not actionable:
+            return current_code, len(current_vulns) == 0, iteration - 1
+
+        next_code = _apply_cegis_patch(current_code, actionable)
+        if next_code == current_code:
+            return current_code, False, iteration
+
+        current_code = next_code
+        with open("patched.py", "w", encoding="utf-8") as f:
+            f.write(current_code + "\n")
+
+        recheck_data = _run_axioma_cli("patched.py")
+        if recheck_data.get("status") == "VERIFIED_SAFE":
+            return current_code, True, iteration
+        current_vulns = recheck_data.get("proven_vulnerabilities", [])
+
+    return current_code, False, max_iters
 
 def generate_issue_report(title: str, body: str) -> str:
     full_text = f"{title}\n{body}".lower()
@@ -48,16 +121,11 @@ def generate_issue_report(title: str, body: str) -> str:
     funcs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
     branches = sum(1 for n in ast.walk(tree) if isinstance(n, ast.If))
     contracts = code.count("@ensures")
+    asserts = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Assert))
 
     t0 = time.perf_counter()
-    res = subprocess.run(
-        [sys.executable, "-m", "axioma.cli", "candidate.py", "--json"],
-        env={**os.environ, "PYTHONPATH": "src"},
-        capture_output=True,
-        text=True,
-    )
+    data = _run_axioma_cli("candidate.py")
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-    data = json.loads(res.stdout)
 
     if data.get("status") == "VERIFIED_SAFE":
         if is_es:
@@ -68,68 +136,40 @@ def generate_issue_report(title: str, body: str) -> str:
                 "#### 📊 Métricas del Análisis Simbólico\n"
                 f"* **Funciones verificadas:** `{', '.join(funcs) or 'N/A'}`\n"
                 f"* **Ramas condicionales exploradas:** `{branches}` rutas simbólicas\n"
-                f"* **Contratos formales (`@ensures`) comprobados:** `{contracts}`\n\n"
+                f"* **Contratos formales (`@ensures`) comprobados:** `{contracts}`\n"
+                f"* **Aserciones internas (`assert`) demostradas:** `{asserts}`\n\n"
                 "> *Certificado generado automáticamente por el motor neuro-simbólico AXIOMA.*"
             )
         return (
             "### ✅ AXIOMA Formal Verification Certificate — PASSED\n\n"
             "**Engine:** Z3 SMT Theorem Prover (First-Order Logic)\n"
             f"**Solver Latency:** `{elapsed_ms} ms`\n\n"
+            "#### 📊 Symbolic Analysis Metrics\n"
+            f"* **Verified functions:** `{', '.join(funcs) or 'N/A'}`\n"
+            f"* **Conditional branches explored:** `{branches}` symbolic paths\n"
+            f"* **Formal contracts (`@ensures`) verified:** `{contracts}`\n"
+            f"* **Internal assertions (`assert`) proven:** `{asserts}`\n\n"
             "> *Generated automatically by AXIOMA Neuro-Symbolic Verification Engine.*"
         )
 
     vulns = data.get("proven_vulnerabilities", [])
-    dead_lines: Set[int] = set()
-    by_line = {}
-
-    for b in vulns:
-        if "UnreachableBranch" in b.get("bug_type", ""):
-            dead_lines.add(b["line_number"])
-        elif b.get("suggested_fix"):
-            by_line.setdefault(b["line_number"], []).append(b["suggested_fix"])
-
-    # Step 1: Inject synthesized guards for runtime/contract vulnerabilities
-    lines = code.splitlines()
-    for ln in sorted(by_line.keys(), reverse=True):
-        if 1 <= ln <= len(lines):
-            indent = len(lines[ln - 1]) - len(lines[ln - 1].lstrip())
-            pad = " " * indent
-            guard_block = textwrap.indent("\n".join(by_line[ln]), pad)
-            lines.insert(ln - 1, guard_block)
-    patched_code = "\n".join(lines)
-
-    # Step 2: Physically eliminate proven UNSAT dead branches via AST NodeTransformer
-    if dead_lines:
-        patched_tree = ast.parse(patched_code)
-        pruned_tree = DeadBranchEliminator(dead_lines).visit(patched_tree)
-        ast.fix_missing_locations(pruned_tree)
-        patched_code = ast.unparse(pruned_tree)
-
-    with open("patched.py", "w", encoding="utf-8") as f:
-        f.write(patched_code + "\n")
-
-    recheck = subprocess.run(
-        [sys.executable, "-m", "axioma.cli", "patched.py", "--json"],
-        env={**os.environ, "PYTHONPATH": "src"},
-        capture_output=True,
-        text=True,
-    )
-    recheck_data = json.loads(recheck.stdout)
-    reverified = recheck_data.get("status") == "VERIFIED_SAFE"
+    patched_code, reverified, iterations = _run_closed_loop_cegis(code, vulns)
 
     func_label = funcs[0] if funcs else "func"
     first_line = vulns[0]["line_number"] if vulns else 1
-    vuln_summary = " + ".join(b["bug_type"].replace(" (Proven)", "") for b in vulns)
+    vuln_summary = " + ".join(
+        b["bug_type"].replace(" (Proven)", "").replace(" (Warning)", "") for b in vulns
+    )
     final_node = (
-        "FixedNode([Parche Certificado UNSAT]):::safe"
+        f"FixedNode([Parche Certificado UNSAT en {iterations} iter.]):::safe"
         if reverified else
-        "FixedNode([Segunda Iteracion Requerida]):::danger"
+        "FixedNode([Revision Manual Requerida]):::danger"
     )
     mermaid_cfg = (
         "```mermaid\n"
         "flowchart TD\n"
         f"    Entry([Entrada: {func_label}]) --> Cond{{Ramas Simbolicas}}\n"
-        "    Cond -->|False| SafeRet([return 0 - UNSAT]):::safe\n"
+        "    Cond -->|False| SafeRet([Ruta Segura - UNSAT]):::safe\n"
         f"    Cond -->|True| VulnNode[Linea {first_line}: {vuln_summary}]:::danger\n"
         f"    VulnNode -->|CEGIS Patch + Re-Verify| {final_node}\n"
         "    classDef danger fill:#4c1d1d,stroke:#ef4444,color:#fecaca;\n"
@@ -143,9 +183,9 @@ def generate_issue_report(title: str, body: str) -> str:
             for b in vulns
         )
         recheck_badge = (
-            "✅ **RE-VERIFICACIÓN Z3 EXITOSA (`UNSAT` de bugs):** El código parcheado fue re-analizado por Z3 y demostrado 100% seguro."
+            f"✅ **RE-VERIFICACIÓN Z3 EXITOSA (`UNSAT` de bugs tras {iterations} iteración(es)):** El código parcheado fue re-analizado por Z3 y demostrado 100% seguro."
             if reverified else
-            "⚠️ Requiere una segunda iteración CEGIS."
+            "⚠️ **Atención:** Se requiere revisión manual (contiene constructos complejos o restricciones acopladas)."
         )
         return (
             "### 🚨 Reporte de Auditoría Formal AXIOMA — VULNERABILIDADES DEMOSTRADAS\n\n"
@@ -169,9 +209,9 @@ def generate_issue_report(title: str, body: str) -> str:
         for b in vulns
     )
     recheck_badge = (
-        "✅ **Z3 RE-VERIFICATION PASSED (`UNSAT` on all bugs):** Patched code was re-analyzed by Z3 and formally proven safe."
+        f"✅ **Z3 RE-VERIFICATION PASSED (`UNSAT` on all bugs after {iterations} iteration(s)):** Patched code was re-analyzed by Z3 and formally proven safe."
         if reverified else
-        "⚠️ Requires a second CEGIS iteration."
+        "⚠️ **Notice:** Manual review required (contains complex constructs or coupled constraints)."
     )
     return (
         "### 🚨 AXIOMA Formal Audit Report — VULNERABILITIES PROVEN\n\n"

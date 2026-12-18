@@ -302,6 +302,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                 return None
             if isinstance(node.value, int):
                 return z3.IntVal(node.value)
+            if isinstance(node.value, float):
+                return z3.RealVal(str(node.value))
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             operand = self._eval_expr(node.operand)
             return -operand if operand is not None else None
@@ -312,6 +314,42 @@ class SymbolicAnalyzer(ast.NodeVisitor):
             if val is not None and z3.is_arith(val):
                 return val  # type: ignore[return-value]
             return None
+        if isinstance(node, ast.IfExp):
+            cond = self._eval_cond(node.test)
+            body = self._eval_expr(node.body)
+            orelse = self._eval_expr(node.orelse)
+            if cond is not None and body is not None and orelse is not None:
+                return z3.If(cond, body, orelse)
+            return None
+        if isinstance(node, ast.BinOp):
+            left = self._eval_expr(node.left)
+            right = self._eval_expr(node.right)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                divisor_code = ast.unparse(node.right)
+                bug = self.symbolic_solver.check_zero_division(
+                    function_name=self.current_function,
+                    line_number=node.lineno,
+                    path_conditions=self.path_conditions,
+                    divisor_expr=right,
+                    divisor_code=divisor_code,
+                    env=self.env,
+                    postconditions=self.postconditions,
+                )
+                if bug:
+                    self.bugs.append(bug)
+                self.safety_assumptions.append(right != 0)
+                if isinstance(node.op, ast.Mod):
+                    return python_mod(left, right)
+                return python_floordiv(left, right)
+        return None
         if isinstance(node, ast.BinOp):
             left = self._eval_expr(node.left)
             right = self._eval_expr(node.right)

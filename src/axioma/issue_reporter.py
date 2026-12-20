@@ -9,23 +9,63 @@ import textwrap
 import time
 from typing import Any, Dict, List, Set, Tuple
 
-class DeadBranchEliminator(ast.NodeTransformer):
-    """AST pass that physically prunes proven UNSAT conditional branches without leaving empty blocks."""
+class CegisAstTransformer(ast.NodeTransformer):
+    """Deterministic AST transformer that prunes UNSAT branches and injects fail-fast guards safely."""
 
-    def __init__(self, dead_lines: Set[int]) -> None:
+    def __init__(self, dead_lines: Set[int], fixes_by_line: Dict[int, List[str]]) -> None:
         self.dead_lines = dead_lines
+        self.fixes_by_line = fixes_by_line
 
-    def visit_If(self, node: ast.If):
-        self.generic_visit(node)
-        if node.lineno in self.dead_lines:
-            return node.orelse if node.orelse else None
-        if not node.body:
-            if node.orelse:
-                node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)
-                node.body = node.orelse
-                node.orelse = []
-                return node
-            return None
+    def _build_guards(self, lineno: int) -> List[ast.stmt]:
+        stmts: List[ast.stmt] = []
+        seen_headers: Set[str] = set()
+        for fix_code in self.fixes_by_line.get(lineno, []):
+            header = fix_code.splitlines()[0].strip()
+            if header in seen_headers:
+                continue
+            seen_headers.add(header)
+            stmts.extend(ast.parse(textwrap.dedent(fix_code)).body)
+        return stmts
+
+    def _transform_stmt_list(self, stmts: List[ast.stmt]) -> List[ast.stmt]:
+        new_stmts: List[ast.stmt] = []
+        for stmt in stmts:
+            lineno = getattr(stmt, "lineno", -1)
+            if isinstance(stmt, ast.If):
+                guards = self._build_guards(lineno)
+                if lineno in self.dead_lines:
+                    new_stmts.extend(guards)
+                    if stmt.orelse:
+                        new_stmts.extend(self._transform_stmt_list(stmt.orelse))
+                    continue
+                stmt.body = self._transform_stmt_list(stmt.body)
+                stmt.orelse = self._transform_stmt_list(stmt.orelse)
+                if not stmt.body:
+                    new_stmts.extend(guards)
+                    if stmt.orelse:
+                        stmt.test = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
+                        stmt.body = stmt.orelse
+                        stmt.orelse = []
+                        new_stmts.append(stmt)
+                    continue
+                new_stmts.extend(guards)
+                new_stmts.append(stmt)
+            elif isinstance(stmt, ast.Return):
+                fixes = self.fixes_by_line.get(lineno, [])
+                direct_returns = [f for f in fixes if f.strip().startswith("return ")]
+                if direct_returns:
+                    new_stmts.append(ast.parse(textwrap.dedent(direct_returns[0])).body[0])
+                else:
+                    new_stmts.extend(self._build_guards(lineno))
+                    new_stmts.append(stmt)
+            else:
+                new_stmts.extend(self._build_guards(lineno))
+                self.generic_visit(stmt)
+                new_stmts.append(stmt)
+        return new_stmts
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        node.body = self._transform_stmt_list(node.body)
         return node
 
 def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
@@ -39,8 +79,10 @@ def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
         return {"status": "ERROR", "proven_vulnerabilities": [], "stderr": res.stderr}
     return json.loads(res.stdout)
 
+
 def _extract_ensures_headers(code: str) -> List[str]:
     return [line.strip() for line in code.splitlines() if re.match(r"^\s*#\s*@(?:ensures|requires)\b", line)]
+
 
 def _inject_runtime_preconditions(code: str) -> str:
     """Injects runtime `if not (<req>): raise ValueError(...)` guards at function entry for @requires contracts."""
@@ -74,15 +116,16 @@ def _inject_runtime_preconditions(code: str) -> str:
             for req in reqs:
                 cond_line = f"if not ({req}):"
                 if cond_line not in existing_top:
-                    guards.append(f'{cond_line}\n    raise ValueError("Precondition failed: {req}")')
+                    guards.append(f"{cond_line}\n    raise ValueError(\"Precondition failed: {req}\")")
             if guards:
                 lines.insert(first_stmt_line - 1, textwrap.indent("\n".join(guards), pad))
     return "\n".join(lines)
 
+
 def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
     ensures_headers = _extract_ensures_headers(code)
     dead_lines: Set[int] = set()
-    by_line: Dict[int, List[Dict[str, Any]]] = {}
+    fixes_by_line: Dict[int, List[str]] = {}
 
     for b in vulns:
         b_type = b.get("bug_type", "")
@@ -91,46 +134,24 @@ def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
         if "UnreachableBranch" in b_type:
             dead_lines.add(b["line_number"])
         elif b.get("suggested_fix"):
-            by_line.setdefault(b["line_number"], []).append(b)
+            fixes_by_line.setdefault(b["line_number"], []).append(b["suggested_fix"])
 
-    lines = code.splitlines()
-    for ln in sorted(by_line.keys(), reverse=True):
-        if 1 <= ln <= len(lines):
-            target_line = lines[ln - 1]
-            stripped = target_line.strip()
-            indent = len(target_line) - len(target_line.lstrip())
-            pad = " " * indent
-            prev_block = "\n".join(lines[max(0, ln - 4) : ln - 1])
+    if not dead_lines and not fixes_by_line:
+        return code
 
-            if stripped.startswith("return "):
-                direct_returns = [b["suggested_fix"] for b in by_line[ln] if b["suggested_fix"].strip().startswith("return ")]
-                if direct_returns:
-                    lines[ln - 1] = textwrap.indent(direct_returns[0], pad)
-                    continue
+    tree = ast.parse(code)
+    transformed = CegisAstTransformer(dead_lines, fixes_by_line).visit(tree)
+    ast.fix_missing_locations(transformed)
+    patched_code = ast.unparse(transformed)
 
-            deduped_fixes = []
-            for b in by_line[ln]:
-                fix = b["suggested_fix"]
-                first_guard_line = fix.splitlines()[0].strip()
-                if first_guard_line not in prev_block and fix not in deduped_fixes:
-                    deduped_fixes.append(fix)
-            if deduped_fixes:
-                guard_block = textwrap.indent("\n".join(deduped_fixes), pad)
-                lines.insert(ln - 1, guard_block)
-    patched_code = "\n".join(lines)
-
-    if dead_lines:
-        patched_tree = ast.parse(patched_code)
-        pruned_tree = DeadBranchEliminator(dead_lines).visit(patched_tree)
-        ast.fix_missing_locations(pruned_tree)
-        patched_code = ast.unparse(pruned_tree)
-        if ensures_headers:
-            existing_headers = set(_extract_ensures_headers(patched_code))
-            missing_headers = [h for h in ensures_headers if h not in existing_headers]
-            if missing_headers:
-                patched_code = "\n".join(missing_headers) + "\n" + patched_code
+    if ensures_headers:
+        existing_headers = set(_extract_ensures_headers(patched_code))
+        missing_headers = [h for h in ensures_headers if h not in existing_headers]
+        if missing_headers:
+            patched_code = "\n".join(missing_headers) + "\n" + patched_code
 
     return patched_code
+
 
 def _run_closed_loop_cegis(
     initial_code: str, initial_vulns: List[Dict[str, Any]], max_iters: int = 4
@@ -293,7 +314,6 @@ def generate_issue_report(title: str, body: str) -> str:
     vulns = data.get("proven_vulnerabilities", [])
     unsupported = [v for v in vulns if "UnsupportedConstruct" in v.get("bug_type", "")]
     patched_code, reverified, iterations = _run_closed_loop_cegis(code, vulns)
-    patched_code = _inject_runtime_preconditions(patched_code)
 
     label = "bug-proven" if reverified else "needs-manual-review"
     with open("axioma_label.txt", "w", encoding="utf-8") as lf:
@@ -370,7 +390,8 @@ def generate_issue_report(title: str, body: str) -> str:
             "##### 🔍 Diferencial Exacto del Parche (`diff`)\n"
             f"{fence}diff\n{diff_text}\n{fence}\n\n"
             "##### 🛡️ Código Completo Certificado\n"
-            f"{fence}python\n{patched_code}\n{fence}\n"
+            f"{fence}python\n{patched_code}\n{fence}\n\n"
+            "> **Nota de Diseño Formal:** AXIOMA sintetiza guardias *fail-fast* (`ValueError`) en lugar de enmascarar valores con `max(0, ...)` para evitar corrupción silenciosa de invariantes. Si tu regla de negocio exige saturación o clamping (ej. en pasarelas de pago), aplica `max(0, ...)` explícitamente tras validar el impacto contable.\n"
             f"{pytest_section}\n"
             "> *Generado y auto-verificado por el pipeline CEGIS de AXIOMA.*"
         )
@@ -417,7 +438,8 @@ def generate_issue_report(title: str, body: str) -> str:
         "##### 🔍 Exact Patch Diff\n"
         f"{fence}diff\n{diff_text}\n{fence}\n\n"
         "##### 🛡️ Full Certified Code\n"
-        f"{fence}python\n{patched_code}\n{fence}\n"
+        f"{fence}python\n{patched_code}\n{fence}\n\n"
+        "> **Formal Design Note:** AXIOMA synthesizes fail-fast guards (`ValueError`) rather than silently masking values with `max(0, ...)` to prevent domain invariant corruption. If your business logic explicitly permits clamping/saturation, apply `max(0, ...)` intentionally after reviewing accounting impact.\n"
         f"{pytest_section}\n"
         "> *Generated and self-verified via AXIOMA CEGIS Pipeline.*"
     )

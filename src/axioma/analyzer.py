@@ -288,8 +288,9 @@ class SymbolicAnalyzer(ast.NodeVisitor):
             return
 
         base_env = dict(self.env)
+        saved_path = list(self.path_conditions)
 
-        self.path_conditions.append(cond)
+        self.path_conditions = [*saved_path, cond]
         dead_branch = self.symbolic_solver.check_branch_feasibility(
             function_name=self.current_function,
             line_number=node.lineno,
@@ -306,9 +307,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                 self.visit(stmt)
         true_returned = self._has_returned_on_path
         true_env = dict(self.env)
-        self.path_conditions.pop()
 
-        self.path_conditions.append(z3.Not(cond))
+        self.path_conditions = [*saved_path, z3.Not(cond)]
         self.env = dict(base_env)
         self._has_returned_on_path = False
         if node.orelse:
@@ -326,7 +326,7 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                     self.visit(stmt)
         false_returned = self._has_returned_on_path
         false_env = dict(self.env)
-        self.path_conditions.pop()
+        self.path_conditions = list(saved_path)
 
         if true_returned and not false_returned:
             self.path_conditions.append(z3.Not(cond))
